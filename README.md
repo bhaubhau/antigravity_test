@@ -29,3 +29,5 @@ Copy `cluster_config.example.json` to `cluster_config.json` and adjust your node
 python cluster_manager.py --mode infer --plan-only
 python cluster_manager.py --mode infer --greedy --max-new-tokens 64
 ```
+
+*Git sync verified across Windows, macOS (`mac-mini`), and Ubuntu (`amd-a8`).*
