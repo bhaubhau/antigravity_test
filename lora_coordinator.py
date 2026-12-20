@@ -308,6 +308,8 @@ def run_eval_generation(
     eos_ids: set[int],
     prompt_text: str,
     max_new_tokens: int = 32,
+    tools: list | None = None,
+    keep_special: bool = False,
 ) -> str:
     text_cfg = s0["text_cfg"]
     messages = [
@@ -316,6 +318,7 @@ def run_eval_generation(
     ]
     inputs = processor.apply_chat_template(
         messages,
+        tools=tools,
         tokenize=True,
         return_dict=True,
         return_tensors="pt",
@@ -392,7 +395,10 @@ def run_eval_generation(
             cur_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
             past_len += seq_len
 
-    return tokenizer.decode([t for t in gen_ids if t not in eos_ids], skip_special_tokens=True).strip()
+    return tokenizer.decode(
+        [t for t in gen_ids if t not in eos_ids],
+        skip_special_tokens=not keep_special,
+    ).strip()
 
 
 def encode_training_pair(processor, question: str, answer: str, device: str):
@@ -420,10 +426,20 @@ def encode_training_pair(processor, question: str, answer: str, device: str):
 
 def load_jsonl_dataset(processor, jsonl_path: Path, device: str):
     """
-    Load OpenAI/HF-style JSONL examples (`{"tools": [...], "messages": [...]}`)
-    for tool-calling or chat fine-tuning. Masks everything up to the first
-    assistant turn with `-100` so loss is computed only on model output!
+    Load Gemma 4 / OpenAI-style JSONL examples (`{"tools": [...], "messages": [...]}`)
+    for tool-calling or chat fine-tuning.
+
+    Loss masking:
+      1. Mask everything up to the first assistant turn (`system` + tool declarations + `user`) with `-100`.
+      2. For tool-calling turns, mask the *contents* of `<|tool_response>...<tool_response|>`
+         (tokens strictly after `50` up through `51`), while keeping token `50` unmasked so
+         the model learns to emit `<|tool_response>` as its stop signal after `<tool_call|>`.
+         This trains the model to emit tool calls + final answers without hallucinating tool outputs.
     """
+    tokenizer = getattr(processor, "tokenizer", processor)
+    tr_start_id = tokenizer.encode("<|tool_response>", add_special_tokens=False)[0]   # 50
+    tr_end_id = tokenizer.encode("<tool_response|>", add_special_tokens=False)[0]     # 51
+
     dataset = []
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -446,6 +462,21 @@ def load_jsonl_dataset(processor, jsonl_path: Path, device: str):
 
         labels = full_ids.clone()
         labels[:, : prompt_ids.shape[1]] = -100
+
+        # Mask tool response bodies (keep `<|tool_response>` itself unmasked as stop signal).
+        ids_list = full_ids[0].tolist()
+        in_tool_resp = False
+        for pos, tid in enumerate(ids_list):
+            if pos < prompt_ids.shape[1]:
+                continue
+            if tid == tr_start_id:
+                in_tool_resp = True
+                continue
+            if in_tool_resp:
+                labels[0, pos] = -100
+                if tid == tr_end_id:
+                    in_tool_resp = False
+
         dataset.append((full_ids.to(device), labels.to(device)))
     return dataset
 
@@ -493,8 +524,19 @@ def main() -> None:
     print(f"Total trainable LoRA params across all 3 nodes: {total_lora:,} (~{total_lora * 4 / 1024**2:.1f} MiB in FP32)")
 
     # --- BEFORE Training Evaluation ---
-    print(f"\n=== BEFORE Fine-Tuning (prompt: {TEST_PROMPT!r}) ===")
-    before_reply = run_eval_generation(s0, conns, processor, tokenizer, device, eos_ids, TEST_PROMPT)
+    eval_prompt = TEST_PROMPT
+    eval_tools = None
+    keep_special = False
+    if args.dataset is not None:
+        first_ex = json.loads(next(l for l in args.dataset.read_text(encoding="utf-8").splitlines() if l.strip()))
+        eval_tools = first_ex.get("tools") or None
+        eval_prompt = next(m["content"] for m in first_ex["messages"] if m["role"] == "user")
+        keep_special = True
+    print(f"\n=== BEFORE Fine-Tuning (prompt: {eval_prompt!r}) ===")
+    before_reply = run_eval_generation(
+        s0, conns, processor, tokenizer, device, eos_ids, eval_prompt,
+        tools=eval_tools, keep_special=keep_special,
+    )
     print(f"  Model reply: {before_reply}", flush=True)
 
     # Pre-tokenize dataset
@@ -642,8 +684,11 @@ def main() -> None:
         print(f"Saved Stage {i} LoRA -> {s_resp['path']}")
 
     # --- AFTER Training Evaluation ---
-    print(f"\n=== AFTER Fine-Tuning (prompt: {TEST_PROMPT!r}) ===")
-    after_reply = run_eval_generation(s0, conns, processor, tokenizer, device, eos_ids, TEST_PROMPT)
+    print(f"\n=== AFTER Fine-Tuning (prompt: {eval_prompt!r}) ===")
+    after_reply = run_eval_generation(
+        s0, conns, processor, tokenizer, device, eos_ids, eval_prompt,
+        tools=eval_tools, keep_special=keep_special,
+    )
     print(f"  Model reply: {after_reply}", flush=True)
 
     for _, sock in conns:
