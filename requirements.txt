@@ -1,0 +1,6 @@
+# Core dependencies for local Gemma 4 inference (install CPU wheels separately if no NVIDIA GPU):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+transformers>=5.0.0
+accelerate
+safetensors
+pillow

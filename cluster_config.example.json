@@ -1,0 +1,51 @@
+{
+  "model_name": "gemma-4-e2b-it",
+  "num_layers": 35,
+  "first_kv_shared_layer": 15,
+  "layer_bf16_gib": 0.123,
+  "ram_safety_margin_gib": 1.5,
+  "nodes": [
+    {
+      "id": "mac-mini",
+      "host": "192.168.0.10",
+      "ssh": "mac-mini",
+      "is_local": false,
+      "os": "macos",
+      "backend": "mps",
+      "has_mlx": true,
+      "speed_weight": 6.0,
+      "project_dir": "~/Documents/git/antigravity_test",
+      "python": "~/Documents/git/antigravity_test/.venv/bin/python",
+      "model_dir": "~/Documents/git/downloaded_models/gemma-4-e2b-it",
+      "port": 50070
+    },
+    {
+      "id": "windows",
+      "host": "192.168.0.20",
+      "ssh": null,
+      "is_local": true,
+      "os": "windows",
+      "backend": "cpu-avx2",
+      "has_mlx": false,
+      "speed_weight": 3.0,
+      "project_dir": "C:\\path\\to\\antigravity_test",
+      "python": "C:\\path\\to\\antigravity_test\\.venv\\Scripts\\python.exe",
+      "model_dir": "C:\\path\\to\\downloaded_models\\gemma-4-e2b-it",
+      "port": 50071
+    },
+    {
+      "id": "amd-a8",
+      "host": "192.168.0.30",
+      "ssh": "amd-a8",
+      "is_local": false,
+      "os": "linux",
+      "backend": "cpu-avx",
+      "has_mlx": false,
+      "speed_weight": 1.0,
+      "project_dir": "~/git/antigravity_test",
+      "python": "~/git/antigravity_test/.venv/bin/python",
+      "model_dir": "~/downloaded_models/gemma-4-e2b-it",
+      "port": 50072
+    }
+  ]
+}
