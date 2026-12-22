@@ -491,6 +491,8 @@ def main() -> None:
     parser.add_argument("--lora-alpha", type=float, default=16.0)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--save-path", type=Path, default=Path("lora_layers_0_15.pt"))
+    parser.add_argument("--checkpoint-path", type=Path, default=Path("lora_checkpoint.pt"), help="Unified elastic checkpoint saved after each epoch.")
+    parser.add_argument("--resume-from", type=Path, default=None, help="Resume training from a unified elastic checkpoint.")
     parser.add_argument("--shutdown-workers", action="store_true")
     args = parser.parse_args()
 
@@ -523,7 +525,28 @@ def main() -> None:
         conns.append((w, sock))
     print(f"Total trainable LoRA params across all 3 nodes: {total_lora:,} (~{total_lora * 4 / 1024**2:.1f} MiB in FP32)")
 
-    # --- BEFORE Training Evaluation ---
+    # --- Optional Resume From Unified Elastic Checkpoint ---
+    start_epoch = 1
+    if args.resume_from is not None and args.resume_from.exists():
+        ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=True)
+        lora_all = ckpt["lora_state"]
+        start_epoch = int(ckpt["completed_epoch"]) + 1
+        # Load Stage 0 slice
+        s0_map = {n: p for n, p in s0["layers"].named_parameters() if "lora_" in n}
+        s0_loaded = 0
+        with torch.no_grad():
+            for name, tensor in lora_all.items():
+                if name in s0_map:
+                    s0_map[name].copy_(tensor.to(s0_map[name].device, dtype=s0_map[name].dtype))
+                    s0_loaded += 1
+        print(f"\n=== RESUMED from {args.resume_from} (completed epoch {ckpt['completed_epoch']}, starting epoch {start_epoch}) ===")
+        print(f"  Stage 0 loaded {s0_loaded}/{len(s0_map)} LoRA tensors.")
+        for i, (_, sock) in enumerate(conns, start=1):
+            send_msg(sock, {"cmd": "load_state", "lora_state": lora_all})
+            lr_resp = recv_msg(sock)
+            print(f"  Stage {i} loaded {lr_resp['loaded']}/{lr_resp['total']} LoRA tensors.")
+
+    # --- BEFORE Training Evaluation (skip on resume) ---
     eval_prompt = TEST_PROMPT
     eval_tools = None
     keep_special = False
@@ -532,12 +555,13 @@ def main() -> None:
         eval_tools = first_ex.get("tools") or None
         eval_prompt = next(m["content"] for m in first_ex["messages"] if m["role"] == "user")
         keep_special = True
-    print(f"\n=== BEFORE Fine-Tuning (prompt: {eval_prompt!r}) ===")
-    before_reply = run_eval_generation(
-        s0, conns, processor, tokenizer, device, eos_ids, eval_prompt,
-        tools=eval_tools, keep_special=keep_special,
-    )
-    print(f"  Model reply: {before_reply}", flush=True)
+    if start_epoch == 1:
+        print(f"\n=== BEFORE Fine-Tuning (prompt: {eval_prompt!r}) ===")
+        before_reply = run_eval_generation(
+            s0, conns, processor, tokenizer, device, eos_ids, eval_prompt,
+            tools=eval_tools, keep_special=keep_special,
+        )
+        print(f"  Model reply: {before_reply}", flush=True)
 
     # Pre-tokenize dataset
     if args.dataset is not None:
@@ -545,128 +569,152 @@ def main() -> None:
         print(f"\nLoaded {len(dataset)} JSONL examples from {args.dataset}")
     else:
         dataset = [encode_training_pair(processor, q, a, device) for q, a in TRAINING_EXAMPLES]
-    print(f"\n=== Starting 3-Node Pipeline-Parallel LoRA Training ({args.epochs} epochs x {len(dataset)} examples) ===")
+    print(f"\n=== Starting Pipeline-Parallel LoRA Training (epochs {start_epoch}..{args.epochs} x {len(dataset)} examples) ===")
     t_train = time.perf_counter()
 
-    step_num = 0
-    for epoch in range(1, args.epochs + 1):
-        epoch_losses = []
-        for ex_idx, (input_ids, labels) in enumerate(dataset, start=1):
-            step_num += 1
-            t_step = time.perf_counter()
-            seq_len = input_ids.shape[1]
-            position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+    def save_unified_checkpoint(completed_epoch: int) -> None:
+        combined: dict[str, torch.Tensor] = {
+            n: p.detach().cpu() for n, p in s0["layers"].named_parameters() if "lora_" in n
+        }
+        for _, sock in conns:
+            send_msg(sock, {"cmd": "get_state"})
+            resp = recv_msg(sock)
+            combined.update(resp["lora_state"])
+        torch.save({"completed_epoch": completed_epoch, "lora_state": combined}, args.checkpoint_path)
+        print(
+            f"[Checkpoint] Saved unified epoch {completed_epoch} ({len(combined)} tensors) -> {args.checkpoint_path}",
+            flush=True,
+        )
 
-            # 1. Stage 0 forward (keep autograd graph!)
-            inputs_embeds = s0["embed_tokens"](input_ids)
-            per_layer_inputs = compute_per_layer_inputs(s0, input_ids, inputs_embeds)
-            mask_kwargs = {
-                "config": text_cfg,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": None,
-                "cache": None,
-                "position_ids": position_ids,
-            }
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-            }
-            pos_embs = {
-                lt: s0["rotary_emb"](inputs_embeds, position_ids, lt)
-                for lt in ("full_attention", "sliding_attention")
-            }
+    step_num = (start_epoch - 1) * len(dataset)
+    try:
+        for epoch in range(start_epoch, args.epochs + 1):
+            epoch_losses = []
+            for ex_idx, (input_ids, labels) in enumerate(dataset, start=1):
+                step_num += 1
+                t_step = time.perf_counter()
+                seq_len = input_ids.shape[1]
+                position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
 
-            shared_kv_states = KVSharingDict()
-            h_s0 = inputs_embeds
-            for idx, layer in enumerate(s0["layers"]):
-                h_s0 = layer(
-                    h_s0,
-                    per_layer_inputs[:, :, idx, :],
-                    shared_kv_states=shared_kv_states,
-                    position_embeddings=pos_embs[text_cfg.layer_types[idx]],
-                    attention_mask=causal_mask_mapping[text_cfg.layer_types[idx]],
-                    position_ids=position_ids,
-                    cache=None,
+                # 1. Stage 0 forward (keep autograd graph!)
+                inputs_embeds = s0["embed_tokens"](input_ids)
+                per_layer_inputs = compute_per_layer_inputs(s0, input_ids, inputs_embeds)
+                mask_kwargs = {
+                    "config": text_cfg,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": None,
+                    "cache": None,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                }
+                pos_embs = {
+                    lt: s0["rotary_emb"](inputs_embeds, position_ids, lt)
+                    for lt in ("full_attention", "sliding_attention")
+                }
+
+                shared_kv_states = KVSharingDict()
+                h_s0 = inputs_embeds
+                for idx, layer in enumerate(s0["layers"]):
+                    h_s0 = layer(
+                        h_s0,
+                        per_layer_inputs[:, :, idx, :],
+                        shared_kv_states=shared_kv_states,
+                        position_embeddings=pos_embs[text_cfg.layer_types[idx]],
+                        attention_mask=causal_mask_mapping[text_cfg.layer_types[idx]],
+                        position_ids=position_ids,
+                        cache=None,
+                    )
+
+                # 2. Forward through remote workers (Stage 1 -> Stage 2)
+                h_cpu = h_s0.detach().to("cpu")
+                ple_cpu = per_layer_inputs.detach().to("cpu")
+                pos_cpu = position_ids.to("cpu")
+                kv_cpu = {k: (v[0].detach().to("cpu"), v[1].detach().to("cpu")) for k, v in shared_kv_states.items()}
+                mask_cpu = {k: (v.to("cpu") if v is not None else None) for k, v in causal_mask_mapping.items()}
+
+                for w, sock in conns:
+                    send_msg(sock, {
+                        "cmd": "forward",
+                        "hidden_states": h_cpu,
+                        "per_layer_inputs": ple_cpu[:, :, w["start"] : w["end"], :].contiguous(),
+                        "shared_kv_states": kv_cpu,
+                        "position_ids": pos_cpu,
+                        "causal_mask_mapping": mask_cpu,
+                    })
+                    h_cpu = recv_msg(sock)["hidden_states"]
+
+                # 3. Stage 0 computes final norm + lm_head + CrossEntropyLoss (shifted by 1!)
+                h_final_leaf = h_cpu.detach().to(device).requires_grad_(True)
+                normed = s0["final_norm"](h_final_leaf)
+                logits = s0["lm_head"](normed).float()
+                cap = text_cfg.final_logit_softcapping
+                if cap is not None:
+                    logits = torch.tanh(logits / cap) * cap
+
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+                loss_val = float(loss.item())
+                epoch_losses.append(loss_val)
+
+                # 4. Backward through head -> Stage 2 -> Stage 1 -> Stage 0!
+                loss.backward()
+                grad_h = h_final_leaf.grad.detach().to("cpu")
+                grad_kv = None
+
+                for w, sock in reversed(conns):
+                    send_msg(sock, {
+                        "cmd": "backward",
+                        "grad_hidden_states": grad_h,
+                        "grad_shared_kv": grad_kv,
+                    })
+                    b_resp = recv_msg(sock)
+                    grad_h = b_resp["grad_hidden_states"]
+                    grad_kv = b_resp["grad_shared_kv"]
+
+                # Backpropagate Stage 0 LoRA weights using BOTH grad_hidden and accumulated grad_shared_kv!
+                bwd_outputs = [h_s0]
+                bwd_grads = [grad_h.to(device)]
+                for k, (k_t, v_t) in shared_kv_states.items():
+                    if k in grad_kv:
+                        gk, gv = grad_kv[k]
+                        bwd_outputs.extend([k_t, v_t])
+                        bwd_grads.extend([gk.to(device), gv.to(device)])
+                torch.autograd.backward(bwd_outputs, bwd_grads)
+
+                # 5. Synchronized AdamW optimizer step across all live nodes!
+                g0 = float(torch.nn.utils.clip_grad_norm_(s0["lora_params"], 1.0).item())
+                s0["optimizer"].step()
+                s0["optimizer"].zero_grad(set_to_none=True)
+
+                gnorms = [round(g0, 3)]
+                for _, sock in conns:
+                    send_msg(sock, {"cmd": "step"})
+                    gnorms.append(round(recv_msg(sock)["grad_norm"], 3))
+
+                print(
+                    f"  Epoch {epoch}/{args.epochs} | Step {step_num:02d} (ex {ex_idx}, {seq_len} tok) | "
+                    f"loss={loss_val:.4f} | grad_norms={gnorms} | {time.perf_counter() - t_step:.2f}s",
+                    flush=True,
                 )
 
-            # 2. Forward through remote workers (Stage 1 -> Stage 2)
-            h_cpu = h_s0.detach().to("cpu")
-            ple_cpu = per_layer_inputs.detach().to("cpu")
-            pos_cpu = position_ids.to("cpu")
-            kv_cpu = {k: (v[0].detach().to("cpu"), v[1].detach().to("cpu")) for k, v in shared_kv_states.items()}
-            mask_cpu = {k: (v.to("cpu") if v is not None else None) for k, v in causal_mask_mapping.items()}
-
-            for w, sock in conns:
-                send_msg(sock, {
-                    "cmd": "forward",
-                    "hidden_states": h_cpu,
-                    "per_layer_inputs": ple_cpu[:, :, w["start"] : w["end"], :].contiguous(),
-                    "shared_kv_states": kv_cpu,
-                    "position_ids": pos_cpu,
-                    "causal_mask_mapping": mask_cpu,
-                })
-                h_cpu = recv_msg(sock)["hidden_states"]
-
-            # 3. Stage 0 computes final norm + lm_head + CrossEntropyLoss (shifted by 1!)
-            h_final_leaf = h_cpu.detach().to(device).requires_grad_(True)
-            normed = s0["final_norm"](h_final_leaf)
-            logits = s0["lm_head"](normed).float()
-            cap = text_cfg.final_logit_softcapping
-            if cap is not None:
-                logits = torch.tanh(logits / cap) * cap
-
-            shift_logits = logits[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                ignore_index=-100,
-            )
-            loss_val = float(loss.item())
-            epoch_losses.append(loss_val)
-
-            # 4. Backward through head -> Stage 2 -> Stage 1 -> Stage 0!
-            loss.backward()
-            grad_h = h_final_leaf.grad.detach().to("cpu")
-            grad_kv = None
-
-            for w, sock in reversed(conns):
-                send_msg(sock, {
-                    "cmd": "backward",
-                    "grad_hidden_states": grad_h,
-                    "grad_shared_kv": grad_kv,
-                })
-                b_resp = recv_msg(sock)
-                grad_h = b_resp["grad_hidden_states"]
-                grad_kv = b_resp["grad_shared_kv"]
-
-            # Backpropagate Stage 0 LoRA weights using BOTH grad_hidden and accumulated grad_shared_kv!
-            bwd_outputs = [h_s0]
-            bwd_grads = [grad_h.to(device)]
-            for k, (k_t, v_t) in shared_kv_states.items():
-                if k in grad_kv:
-                    gk, gv = grad_kv[k]
-                    bwd_outputs.extend([k_t, v_t])
-                    bwd_grads.extend([gk.to(device), gv.to(device)])
-            torch.autograd.backward(bwd_outputs, bwd_grads)
-
-            # 5. Synchronized AdamW optimizer step across all 3 nodes!
-            g0 = float(torch.nn.utils.clip_grad_norm_(s0["lora_params"], 1.0).item())
-            s0["optimizer"].step()
-            s0["optimizer"].zero_grad(set_to_none=True)
-
-            gnorms = [round(g0, 3)]
-            for _, sock in conns:
-                send_msg(sock, {"cmd": "step"})
-                gnorms.append(round(recv_msg(sock)["grad_norm"], 3))
-
-            print(
-                f"  Epoch {epoch}/{args.epochs} | Step {step_num:02d} (ex {ex_idx}, {seq_len} tok) | "
-                f"loss={loss_val:.4f} | grad_norms={gnorms} | {time.perf_counter() - t_step:.2f}s",
-                flush=True,
-            )
-
-        print(f"--- Epoch {epoch} avg loss: {sum(epoch_losses) / len(epoch_losses):.4f} ---", flush=True)
+            print(f"--- Epoch {epoch} avg loss: {sum(epoch_losses) / len(epoch_losses):.4f} ---", flush=True)
+            save_unified_checkpoint(epoch)
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        print(f"\n[FAILOVER] Worker connection lost ({exc})! Signaling cluster_manager to re-shard and resume.", flush=True)
+        for _, sock in conns:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        raise SystemExit(42)
 
     print(f"\nTraining finished in {time.perf_counter() - t_train:.1f}s!")
 

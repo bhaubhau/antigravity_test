@@ -457,9 +457,12 @@ def launch_plan(plan: dict, args: argparse.Namespace) -> int:
         coord = plan["coordinator"]
         workers_arg = " ".join(worker_specs)
         if mode == "train":
+            ckpt_arg = f"--checkpoint-path {args.checkpoint_path}"
+            resume_arg = f"--resume-from {args.checkpoint_path}" if getattr(args, "_resuming", False) else ""
             coord_cmd = (
                 f"{coord['python']} -u {coord['project_dir']}/{coord_script} "
-                f"--workers {workers_arg} --epochs {args.epochs} --lr {args.lr} --shutdown-workers"
+                f"--workers {workers_arg} --epochs {args.epochs} --lr {args.lr} "
+                f"{ckpt_arg} {resume_arg} --shutdown-workers"
             )
         else:
             coord_cmd = (
@@ -490,20 +493,35 @@ def main() -> None:
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--checkpoint-path", default="lora_checkpoint.pt", help="Unified checkpoint path for elastic resume.")
+    parser.add_argument("--max-failovers", type=int, default=3, help="Max mid-run re-shard/resume attempts when a worker dies.")
     args = parser.parse_args()
 
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
     sim_off = {x.strip() for x in args.simulate_offline.split(",") if x.strip()}
+    args._resuming = False
 
-    statuses = discover_cluster(cfg, sim_off)
-    print_cluster_table(statuses)
+    for attempt in range(args.max_failovers + 1):
+        statuses = discover_cluster(cfg, sim_off)
+        print_cluster_table(statuses)
 
-    plan = build_execution_plan(cfg, statuses, args.mode)
-    print_plan(plan)
+        plan = build_execution_plan(cfg, statuses, args.mode)
+        print_plan(plan)
 
-    if args.plan_only:
-        return
-    sys.exit(launch_plan(plan, args))
+        if args.plan_only:
+            return
+
+        rc = launch_plan(plan, args)
+        if rc == 42 and args.mode == "train" and attempt < args.max_failovers:
+            print(
+                f"\n[Elastic Failover] Attempt {attempt + 1}/{args.max_failovers}: "
+                "coordinator exited with code 42 (worker lost). Re-discovering cluster & resuming from checkpoint...",
+                flush=True,
+            )
+            args._resuming = True
+            time.sleep(2.0)
+            continue
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

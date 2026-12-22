@@ -400,6 +400,26 @@ def main() -> None:
                         print(f"Saved LoRA adapter ({len(state)} tensors) -> {save_path}", flush=True)
                         send_msg(conn, {"ok": True, "path": str(save_path)})
 
+                    elif cmd == "get_state":
+                        # Return local LoRA weights so the coordinator can write one unified,
+                        # topology-independent checkpoint (keys are `{layer_idx}.{subpath}.lora_A/B`).
+                        state = extract_lora_state(layers)
+                        send_msg(conn, {"ok": True, "lora_state": state})
+
+                    elif cmd == "load_state":
+                        # Load only the tensors matching layers currently owned by this worker.
+                        # This lets a 3-node checkpoint resume cleanly on 2 nodes (or 1 node)!
+                        incoming = msg["lora_state"]
+                        param_map = {n: p for n, p in layers.named_parameters() if "lora_" in n}
+                        loaded = 0
+                        with torch.no_grad():
+                            for name, tensor in incoming.items():
+                                if name in param_map:
+                                    param_map[name].copy_(tensor.to(param_map[name].device, dtype=param_map[name].dtype))
+                                    loaded += 1
+                        print(f"Loaded {loaded}/{len(param_map)} LoRA tensors from checkpoint.", flush=True)
+                        send_msg(conn, {"ok": True, "loaded": loaded, "total": len(param_map)})
+
                     elif cmd == "shutdown":
                         send_msg(conn, {"cmd": "bye"})
                         print("Received shutdown signal. Exiting.", flush=True)
