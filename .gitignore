@@ -6,6 +6,7 @@ __pycache__/
 
 # Trained adapter weights & logs
 *.pt
+*.safetensors
 *.log
 .worker_*.log
 
