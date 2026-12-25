@@ -54,3 +54,23 @@ All 32 runs below (16 configurations: **4 networks × 4 topologies**, each with 
   3. `MORE_BSNL` (`192.168.1.15/.3/.16`)
   4. `vivo V29` hotspot (`10.202.173.24/.135/.102`)
   5. mDNS fallback (`apples-Mac-mini.local`, `ubuntu2604.local`)
+
+## Single-Node & Cross-Node Adapter Benchmarks (`gemma-4-e2b-it`)
+
+| # | Benchmark | Machine / Mode | Load | Speed | Memory | Loss / Reply |
+| :---: | --- | --- | ---: | ---: | ---: | --- |
+| **1** | **Full model inference (MPS)** | `mac-mini` BF16 `--attn eager` | `23.9–29.4s` | **`3.50–5.69 tok/s`** | `9.51 GiB` MPS | Base reply *(MLX BF16: `17.65 tok/s`; MLX INT4: `56.05 tok/s`)* |
+| **2** | **Quantized inference (`amd-a8`)** | `amd-a8` INT4 + disk PLE | `93.2s` | **`0.09 tok/s`** (`24` tok in `279.0s`) | `2.34 GiB` RSS | Base reply (*"I do not have access to real-time or private information..."*) |
+| **3** | **Quantized inference (Windows)** | Windows INT4 + disk PLE | `15.7s` | **`0.30 tok/s`** | `2.42 GiB` RSS | Base reply *(3.3× faster than `amd-a8`)* |
+| **4** | **Full LoRA fine-tuning (MPS) + inference** | `mac-mini` PyTorch MPS BF16 (`6 ep / 18 steps`) | `29.15s` | **`0.67s/step`** (`12.04s` total) | `11.12 GiB` driver | `3.6199 →` **`0.0009`** · `"Bhavik's home AI cluster is codenamed Project Nebula."` |
+| **5** | **Quantized LoRA fine-tuning (Windows)** | Windows CPU INT4 QLoRA (`2 steps`, `40 tok`) | `14.7s` | **`165.50s/step`** (`160.87s` / `170.13s`) | **`1.08–1.10 GiB`** RSS | `2.8705 → 0.8991` *(247× slower than Mac MPS; ~50 min for 18 steps)* |
+| **6a** | **Mac MPS LoRA → Windows INT4 (`attach`)** | Windows INT4 base + **`8.87 MiB`** INT4 A/B (`175/175`) | **`15.5s`** | **`0.33 tok/s`** (`16` tok in `48.6s`) | `2.42 GiB` RSS | `"Bhavik's home AI cluster is codenamed Project Nebula."` ★ |
+| **6b** | **Mac MPS LoRA → Windows INT4 (`merge`)** | Windows delta fused before INT4 base quant | `18.1s` | `0.30 tok/s` (`14` tok in `46.3s`) | `2.43 GiB` RSS | `"Bhavik's home AI cluster codename Project Nebula."` *(slight rounding loss)* |
+| **6c** | **Mac MPS LoRA → `amd-a8` INT4 (`attach`)** | `amd-a8` INT4 base + **`8.87 MiB`** INT4 A/B (`175/175`) | `68.9s` | **`0.09 tok/s`** (`16` tok in `183.0s`) | `2.37 GiB` RSS | `"Bhavik's home AI cluster is codenamed Project Nebula."` ★ |
+
+### Adapter Workflow Takeaway
+
+**Train on Mac (`12.04s`), `scp` `mps_lora_adapter.pt` (`44.50 MiB`), INT4-quantize A/B separately (`8.87 MiB`, 5× smaller), and attach it to any INT4 CPU node:**
+- Exact match to full BF16 MPS output on both **Windows** (`0.33 tok/s`, `2.42 GiB` RSS) and **`amd-a8`** (`0.09 tok/s`, `2.37 GiB` RSS).
+- **247× faster** than training QLoRA on Windows CPU (`12.04s` vs `~50 min`) and **14.6× faster** than the fastest 3-node distributed LoRA run (`175.3s`).
+- **`attach` mode beats `merge` mode** under INT4 quantization because separate per-row scales preserve the small LoRA delta instead of rounding it into coarse base weight bins.
