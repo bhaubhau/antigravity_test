@@ -17,8 +17,11 @@ Prompt (Windows)
 # 1. Check live cluster routing (works offline with 0, 1, 2, or 3 nodes)
 python router.py
 
-# 2. Run one Generate -> Execute -> Log cycle
+# 2. Run one Generate -> Execute -> Log cycle (inline snippet)
 python self_improve_loop.py --task "Write a pandas script that prints column sums"
+
+# 2b. Let the local model GENERATE a reusable tool module, run its self-test, and register it
+python self_improve_loop.py --mode tool --tool-name csv_summary --task "Summarize row count and numeric sums of a pandas DataFrame"
 
 # 3. Run in offline travel mode (no SSH probes, pure local Windows INT4)
 python self_improve_loop.py --offline --task "Create a FastAPI /health endpoint"
