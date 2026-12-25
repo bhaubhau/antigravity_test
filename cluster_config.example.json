@@ -9,6 +9,10 @@
       "id": "mac-mini",
       "lan_host": "192.168.50.1",
       "wifi_host": "192.168.0.10",
+      "wifi_hosts": [
+        "192.168.0.10",
+        "your-mac.local"
+      ],
       "ssh_user": "your-mac-user",
       "is_local": false,
       "os": "macos",
@@ -24,6 +28,9 @@
       "id": "windows",
       "lan_host": "192.168.50.2",
       "wifi_host": "192.168.0.20",
+      "wifi_hosts": [
+        "192.168.0.20"
+      ],
       "ssh_user": null,
       "is_local": true,
       "os": "windows",
@@ -39,6 +46,10 @@
       "id": "amd-a8",
       "lan_host": "192.168.50.3",
       "wifi_host": "192.168.0.30",
+      "wifi_hosts": [
+        "192.168.0.30",
+        "your-linux.local"
+      ],
       "ssh_user": "your-linux-user",
       "is_local": false,
       "os": "linux",

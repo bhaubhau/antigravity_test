@@ -72,32 +72,62 @@ def _tcp_port_open(host: str, port: int = 22, timeout_s: float = 1.0) -> bool:
 
 
 def _node_candidates(node: dict) -> list[tuple[str, str]]:
-    """Return ordered `(link_label, ip)` pairs: LAN first, then Wi-Fi."""
+    """Return ordered `(link_label, host)` pairs: LAN first, then known Wi-Fi IPs & mDNS."""
     cands: list[tuple[str, str]] = []
-    if node.get("lan_host"):
-        cands.append(("LAN", node["lan_host"]))
-    if node.get("wifi_host"):
-        cands.append(("Wi-Fi", node["wifi_host"]))
-    if not cands and node.get("host"):
-        cands.append(("default", node["host"]))
+    seen: set[str] = set()
+
+    def _add(label: str, host: str | None) -> None:
+        if host and host not in seen:
+            cands.append((label, host))
+            seen.add(host)
+
+    _add("LAN", node.get("lan_host"))
+    for wh in node.get("wifi_hosts") or []:
+        label = "mDNS" if wh.endswith(".local") else "Wi-Fi"
+        _add(label, wh)
+    _add("Wi-Fi", node.get("wifi_host"))
+    if not cands:
+        _add("default", node.get("host"))
     return cands
+
+
+def _resolve_ipv4(host: str, timeout_s: float = 1.0) -> str | None:
+    """Resolve hostname (including *.local mDNS) to an IPv4 string, or None."""
+    try:
+        ip = socket.gethostbyname(host)
+        return ip
+    except OSError:
+        return None
+
+
+def _subnet24(ip: str) -> str:
+    parts = ip.split(".")
+    return ".".join(parts[:3]) if len(parts) == 4 else ""
 
 
 def probe_local(node: dict) -> dict:
     mem = psutil.virtual_memory()
     model_file = Path(node["model_dir"]) / "model.safetensors"
     active_ips = _active_local_ipv4s()
+    lan_ip = node.get("lan_host")
 
     chosen_link = "local"
     chosen_host = node.get("host") or node.get("wifi_host") or "127.0.0.1"
+    # Prefer a known LAN/Wi-Fi IP that is active on this machine right now
     for label, ip in _node_candidates(node):
         if ip in active_ips:
             chosen_link, chosen_host = label, ip
             break
+    else:
+        # Unknown network (e.g. new hotspot/hotel Wi-Fi): pick any non-loopback, non-LAN IPv4
+        non_lan = sorted(ip for ip in active_ips if not ip.startswith(("127.", "169.254.")) and ip != lan_ip)
+        if non_lan:
+            chosen_link, chosen_host = "Wi-Fi", non_lan[0]
 
     return {
         **node,
         "host": chosen_host,
+        "active_ips": sorted(active_ips),
         "ssh": None,
         "link": chosen_link,
         "online": True,
@@ -138,10 +168,11 @@ def probe_remote(node: dict, timeout_s: int = 5) -> dict:
     ssh_user = node.get("ssh_user")
     last_err = "no reachable address"
 
-    for label, ip in _node_candidates(node):
+    for label, raw_host in _node_candidates(node):
+        ip = _resolve_ipv4(raw_host) or raw_host
         # Fast TCP port-22 pre-check so an unplugged LAN cable falls back in <=1s!
         if not _tcp_port_open(ip, 22, timeout_s=1.0):
-            last_err = f"{label} ({ip}): unreachable"
+            last_err = f"{label} ({raw_host}): unreachable"
             continue
         ssh_target = f"{ssh_user}@{ip}" if ssh_user else (node.get("ssh") or ip)
         try:
@@ -166,7 +197,7 @@ def probe_remote(node: dict, timeout_s: int = 5) -> dict:
                 "error": None,
             }
         except Exception as exc:
-            last_err = f"{label} ({ip}): {str(exc)[:80]}"
+            last_err = f"{label} ({raw_host}): {str(exc)[:80]}"
 
     return {
         **node,
@@ -333,16 +364,34 @@ def build_execution_plan(cfg: dict, statuses: list[dict], mode: str) -> dict:
 
     # Case A: Mac mini is online AND at least 1 CPU worker is online -> Distributed pipeline!
     if mac and cpu_workers and mac["free_ram_gib"] >= 7.0:
-        # Ensure every worker uses the same subnet as the coordinator (`mac-mini`).
-        # If `mac-mini` fell back to Wi-Fi (192.168.0.x) while a worker's Ethernet port
-        # is still plugged into a router (192.168.50.x), force the worker to advertise its Wi-Fi IP!
+        # Align each worker to the coordinator's (`mac-mini`) active /24 subnet when possible.
+        # On a new hotspot/Wi-Fi, this automatically picks the local machine's IP on that subnet!
+        coord_subnet = _subnet24(mac.get("host", ""))
         coord_link = mac.get("link")
         aligned_workers = []
         for w in cpu_workers:
-            if coord_link == "Wi-Fi" and w.get("link") == "LAN" and w.get("wifi_host"):
-                aligned_workers.append({**w, "host": w["wifi_host"], "link": "Wi-Fi"})
-            else:
-                aligned_workers.append(w)
+            w_subnet = _subnet24(w.get("host", ""))
+            if coord_subnet and w_subnet != coord_subnet:
+                # Local node: inspect all active IPv4s for a match on the coordinator's /24
+                match_ip = next(
+                    (ip for ip in w.get("active_ips", []) if _subnet24(ip) == coord_subnet),
+                    None,
+                )
+                if match_ip:
+                    aligned_workers.append({**w, "host": match_ip, "link": coord_link or "Wi-Fi"})
+                    continue
+                # Remote node: check any configured wifi_hosts matching the coordinator's /24
+                match_cfg = next(
+                    (ip for ip in (w.get("wifi_hosts") or []) if _subnet24(ip) == coord_subnet),
+                    None,
+                )
+                if match_cfg:
+                    aligned_workers.append({**w, "host": match_cfg, "link": "Wi-Fi"})
+                    continue
+                if coord_link in ("Wi-Fi", "mDNS") and w.get("link") == "LAN" and w.get("wifi_host"):
+                    aligned_workers.append({**w, "host": w["wifi_host"], "link": "Wi-Fi"})
+                    continue
+            aligned_workers.append(w)
         worker_plan = allocate_layers_across_workers(aligned_workers, first_shared, total_layers, layer_gib, margin)
         if worker_plan:
             return {
