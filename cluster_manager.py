@@ -49,13 +49,57 @@ import psutil
 CONFIG_PATH = Path(__file__).parent / "cluster_config.json"
 
 
-# --- 1. Live Cluster Discovery ---
+# --- 1. Live Cluster Discovery (Ethernet-first -> Wi-Fi fallback!) ---
+
+def _active_local_ipv4s() -> set[str]:
+    ips: set[str] = set()
+    stats = psutil.net_if_stats()
+    for ifname, addrs in psutil.net_if_addrs().items():
+        if ifname in stats and not stats[ifname].isup:
+            continue
+        for addr in addrs:
+            if addr.family == socket.AF_INET:
+                ips.add(addr.address)
+    return ips
+
+
+def _tcp_port_open(host: str, port: int = 22, timeout_s: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _node_candidates(node: dict) -> list[tuple[str, str]]:
+    """Return ordered `(link_label, ip)` pairs: LAN first, then Wi-Fi."""
+    cands: list[tuple[str, str]] = []
+    if node.get("lan_host"):
+        cands.append(("LAN", node["lan_host"]))
+    if node.get("wifi_host"):
+        cands.append(("Wi-Fi", node["wifi_host"]))
+    if not cands and node.get("host"):
+        cands.append(("default", node["host"]))
+    return cands
+
 
 def probe_local(node: dict) -> dict:
     mem = psutil.virtual_memory()
     model_file = Path(node["model_dir"]) / "model.safetensors"
+    active_ips = _active_local_ipv4s()
+
+    chosen_link = "local"
+    chosen_host = node.get("host") or node.get("wifi_host") or "127.0.0.1"
+    for label, ip in _node_candidates(node):
+        if ip in active_ips:
+            chosen_link, chosen_host = label, ip
+            break
+
     return {
         **node,
+        "host": chosen_host,
+        "ssh": None,
+        "link": chosen_link,
         "online": True,
         "total_ram_gib": round(mem.total / 1024**3, 2),
         "free_ram_gib": round(mem.available / 1024**3, 2),
@@ -64,7 +108,7 @@ def probe_local(node: dict) -> dict:
     }
 
 
-def probe_remote(node: dict, timeout_s: int = 6) -> dict:
+def probe_remote(node: dict, timeout_s: int = 5) -> dict:
     # Single compact Python snippet that works identically on macOS and Linux.
     py_code = (
         "import json, os, shutil; "
@@ -91,33 +135,50 @@ def probe_remote(node: dict, timeout_s: int = 6) -> dict:
     ).replace("MODEL_DIR", repr(node["model_dir"]))
 
     remote_cmd = f"{node['python']} -c {shlex.quote(py_code)}"
-    try:
-        res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_s}", node["ssh"], remote_cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s + 8,
-        )
-        if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout).strip().splitlines()[-1] if (res.stderr or res.stdout).strip() else f"exit {res.returncode}")
-        data = json.loads(res.stdout.strip().splitlines()[-1])
-        return {
-            **node,
-            "online": True,
-            "total_ram_gib": data["total"],
-            "free_ram_gib": data["free"],
-            "model_ok": bool(data["model_ok"]),
-            "error": None,
-        }
-    except Exception as exc:
-        return {
-            **node,
-            "online": False,
-            "total_ram_gib": 0.0,
-            "free_ram_gib": 0.0,
-            "model_ok": False,
-            "error": str(exc)[:100],
-        }
+    ssh_user = node.get("ssh_user")
+    last_err = "no reachable address"
+
+    for label, ip in _node_candidates(node):
+        # Fast TCP port-22 pre-check so an unplugged LAN cable falls back in <=1s!
+        if not _tcp_port_open(ip, 22, timeout_s=1.0):
+            last_err = f"{label} ({ip}): unreachable"
+            continue
+        ssh_target = f"{ssh_user}@{ip}" if ssh_user else (node.get("ssh") or ip)
+        try:
+            res = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_s}", ssh_target, remote_cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s + 8,
+            )
+            if res.returncode != 0:
+                raise RuntimeError((res.stderr or res.stdout).strip().splitlines()[-1] if (res.stderr or res.stdout).strip() else f"exit {res.returncode}")
+            data = json.loads(res.stdout.strip().splitlines()[-1])
+            return {
+                **node,
+                "host": ip,
+                "ssh": ssh_target,
+                "link": label,
+                "online": True,
+                "total_ram_gib": data["total"],
+                "free_ram_gib": data["free"],
+                "model_ok": bool(data["model_ok"]),
+                "error": None,
+            }
+        except Exception as exc:
+            last_err = f"{label} ({ip}): {str(exc)[:80]}"
+
+    return {
+        **node,
+        "host": node.get("wifi_host") or node.get("lan_host") or node.get("host", ""),
+        "ssh": node.get("ssh"),
+        "link": "-",
+        "online": False,
+        "total_ram_gib": 0.0,
+        "free_ram_gib": 0.0,
+        "model_ok": False,
+        "error": last_err,
+    }
 
 
 def discover_cluster(cfg: dict, simulate_offline: set[str]) -> list[dict]:
@@ -148,14 +209,15 @@ def discover_cluster(cfg: dict, simulate_offline: set[str]) -> list[dict]:
 
 def print_cluster_table(statuses: list[dict]) -> None:
     print("\n=== Cluster Discovery ===")
-    print(f"{'Node':<10} {'Status':<9} {'Backend':<10} {'Free / Total RAM':<18} {'Model':<7} {'Notes'}")
-    print("-" * 78)
+    print(f"{'Node':<10} {'Status':<9} {'Link':<7} {'Backend':<10} {'Free / Total RAM':<18} {'Model':<7} {'Address / Notes'}")
+    print("-" * 88)
     for s in statuses:
         status = "ONLINE" if s["online"] else "OFFLINE"
+        link = s.get("link", "-") if s["online"] else "-"
         ram = f"{s['free_ram_gib']:.2f} / {s['total_ram_gib']:.2f} GiB" if s["online"] else "-"
         model = "OK" if s["model_ok"] else ("MISS" if s["online"] else "-")
         notes = s["error"] or s["host"]
-        print(f"{s['id']:<10} {status:<9} {s['backend']:<10} {ram:<18} {model:<7} {notes}")
+        print(f"{s['id']:<10} {status:<9} {link:<7} {s['backend']:<10} {ram:<18} {model:<7} {notes}")
 
 
 # --- 2. Adaptive Shard & Fallback Planner ---

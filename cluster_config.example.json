@@ -7,8 +7,9 @@
   "nodes": [
     {
       "id": "mac-mini",
-      "host": "192.168.0.10",
-      "ssh": "mac-mini",
+      "lan_host": "192.168.50.1",
+      "wifi_host": "192.168.0.10",
+      "ssh_user": "your-mac-user",
       "is_local": false,
       "os": "macos",
       "backend": "mps",
@@ -21,8 +22,9 @@
     },
     {
       "id": "windows",
-      "host": "192.168.0.20",
-      "ssh": null,
+      "lan_host": "192.168.50.2",
+      "wifi_host": "192.168.0.20",
+      "ssh_user": null,
       "is_local": true,
       "os": "windows",
       "backend": "cpu-avx2",
@@ -35,8 +37,9 @@
     },
     {
       "id": "amd-a8",
-      "host": "192.168.0.30",
-      "ssh": "amd-a8",
+      "lan_host": "192.168.50.3",
+      "wifi_host": "192.168.0.30",
+      "ssh_user": "your-linux-user",
       "is_local": false,
       "os": "linux",
       "backend": "cpu-avx",
