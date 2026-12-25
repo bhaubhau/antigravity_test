@@ -333,7 +333,17 @@ def build_execution_plan(cfg: dict, statuses: list[dict], mode: str) -> dict:
 
     # Case A: Mac mini is online AND at least 1 CPU worker is online -> Distributed pipeline!
     if mac and cpu_workers and mac["free_ram_gib"] >= 7.0:
-        worker_plan = allocate_layers_across_workers(cpu_workers, first_shared, total_layers, layer_gib, margin)
+        # Ensure every worker uses the same subnet as the coordinator (`mac-mini`).
+        # If `mac-mini` fell back to Wi-Fi (192.168.0.x) while a worker's Ethernet port
+        # is still plugged into a router (192.168.50.x), force the worker to advertise its Wi-Fi IP!
+        coord_link = mac.get("link")
+        aligned_workers = []
+        for w in cpu_workers:
+            if coord_link == "Wi-Fi" and w.get("link") == "LAN" and w.get("wifi_host"):
+                aligned_workers.append({**w, "host": w["wifi_host"], "link": "Wi-Fi"})
+            else:
+                aligned_workers.append(w)
+        worker_plan = allocate_layers_across_workers(aligned_workers, first_shared, total_layers, layer_gib, margin)
         if worker_plan:
             return {
                 "strategy": "distributed_pipeline",
@@ -405,7 +415,7 @@ def print_plan(plan: dict) -> None:
         for i, wp in enumerate(plan["workers"], start=1):
             w = wp["node"]
             print(
-                f"  Stage {i} ({w['id']:<8}, CPU {wp['dtype']:<8}): "
+                f"  Stage {i} ({w['id']:<8}, {w.get('link', '-')} {w['host']}, CPU {wp['dtype']:<8}): "
                 f"layers [{wp['start']}, {wp['end']}) ({wp['end'] - wp['start']} layers, ~{wp['est_ram_gib']:.2f} GiB)"
             )
     elif plan["strategy"] == "single_mlx":
