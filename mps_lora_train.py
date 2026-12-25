@@ -192,7 +192,7 @@ def main() -> None:
     avg_step = sum(step_times) / len(step_times)
     print(f"\nTraining finished in {train_s:.2f}s (avg {avg_step:.2f}s/step, range {min(step_times):.2f}-{max(step_times):.2f}s)!", flush=True)
     if device.type == "mps":
-        print(f"MPS peak allocated: {torch.mps.max_allocated_memory() / 1024**3:.2f} GiB", flush=True)
+        print(f"MPS driver allocated: {torch.mps.driver_allocated_memory() / 1024**3:.2f} GiB", flush=True)
 
     # Save portable adapter state dict normalized to `model.layers.<idx>...`
     state_dict: dict[str, torch.Tensor] = {}
