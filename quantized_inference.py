@@ -253,7 +253,58 @@ def _set_param_or_buffer(root: nn.Module, dotted_name: str, tensor: torch.Tensor
         setattr(parent, leaf, nn.Parameter(tensor, requires_grad=False))
 
 
-def load_quantized_gemma4(model_path: Path, bits: int = 4) -> tuple[Gemma4ForCausalLM, object]:
+class QuantizedLoRALinear(nn.Module):
+    """Wraps a quantized base Linear with separately quantized LoRA A/B adapters."""
+
+    def __init__(
+        self,
+        base: WeightOnlyQuantLinear,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scaling: float,
+        bits: int = 4,
+    ):
+        super().__init__()
+        self.base = base
+        self.scaling = float(scaling)
+        self.q_lora_a = WeightOnlyQuantLinear(lora_a, bits=bits, bias=None)
+        self.q_lora_b = WeightOnlyQuantLinear(lora_b, bits=bits, bias=None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base(x)
+        delta = self.q_lora_b(self.q_lora_a(x)) * self.scaling
+        return (base_out.to(torch.float32) + delta.to(torch.float32)).to(x.dtype)
+
+
+def _load_lora_adapter(adapter_path: Path) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], float]:
+    """Load LoRA `(lora_A, lora_B)` pairs from a `.pt` adapter file."""
+    raw = torch.load(adapter_path, map_location="cpu", weights_only=False)
+    if isinstance(raw, dict) and "state_dict" in raw:
+        scaling = float(raw.get("scaling", 2.0))
+        sd = raw["state_dict"]
+    else:
+        scaling = 2.0
+        sd = raw
+
+    pairs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for k, v in sd.items():
+        if k.endswith(".lora_A"):
+            prefix = k[: -len(".lora_A")]
+            # Normalize `model.language_model.layers.X...` -> `model.layers.X...`
+            norm = prefix.replace("model.language_model.", "model.", 1)
+            b_key = prefix + ".lora_B"
+            if b_key in sd:
+                pairs[norm] = (v.detach().to(torch.float32), sd[b_key].detach().to(torch.float32))
+    return pairs, scaling
+
+
+def load_quantized_gemma4(
+    model_path: Path,
+    bits: int = 4,
+    lora_adapter: Path | None = None,
+    lora_mode: str = "attach",
+    adapter_bits: int = 4,
+) -> tuple[Gemma4ForCausalLM, object]:
     """
     Build `Gemma4ForCausalLM` on `meta` device and stream-load weights directly
     from `model.safetensors` with INT4/INT8 quantization + mmap'd PLE table.
@@ -297,21 +348,51 @@ def load_quantized_gemma4(model_path: Path, bits: int = 4) -> tuple[Gemma4ForCau
 
     # 5. Quantize every `nn.Linear` inside the text backbone (excluding tied `lm_head`)
     #    one tensor at a time directly from disk.
+    lora_pairs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    lora_scaling = 2.0
+    if lora_adapter is not None:
+        lora_pairs, lora_scaling = _load_lora_adapter(lora_adapter)
+        print(
+            f"LoRA adapter      : {lora_adapter.name} ({len(lora_pairs)} layers, "
+            f"scaling={lora_scaling}, mode={lora_mode}, adapter_bits=INT{adapter_bits})"
+        )
+
     linear_names = [
         name for name, mod in model.named_modules()
         if isinstance(mod, nn.Linear) and name != "lm_head"
     ]
     bf16_bytes = 0
     quant_bytes = 0
+    adapter_fp32_bytes = 0
+    adapter_quant_bytes = 0
+    attached_count = 0
     for name in linear_names:
         st_key = name.replace("model.", "model.language_model.", 1) + ".weight"
         w = st_file.get_tensor(st_key)
         bf16_bytes += w.numel() * 2
+        lora_ab = lora_pairs.get(name)
+        if lora_ab is not None and lora_mode == "merge":
+            a, b = lora_ab
+            w = w.to(torch.float32) + lora_scaling * (b @ a)
+            attached_count += 1
         q_mod = WeightOnlyQuantLinear(w, bits=bits, bias=None)
         quant_bytes += q_mod.qweight.numel() * q_mod.qweight.element_size()
         quant_bytes += q_mod.scale.numel() * q_mod.scale.element_size()
         del w
-        _set_module_by_name(model, name, q_mod)
+        if lora_ab is not None and lora_mode == "attach":
+            a, b = lora_ab
+            adapter_fp32_bytes += (a.numel() + b.numel()) * 4
+            wrapped = QuantizedLoRALinear(q_mod, a, b, scaling=lora_scaling, bits=adapter_bits)
+            adapter_quant_bytes += (
+                wrapped.q_lora_a.qweight.numel() * wrapped.q_lora_a.qweight.element_size()
+                + wrapped.q_lora_a.scale.numel() * wrapped.q_lora_a.scale.element_size()
+                + wrapped.q_lora_b.qweight.numel() * wrapped.q_lora_b.qweight.element_size()
+                + wrapped.q_lora_b.scale.numel() * wrapped.q_lora_b.scale.element_size()
+            )
+            _set_module_by_name(model, name, wrapped)
+            attached_count += 1
+        else:
+            _set_module_by_name(model, name, q_mod)
 
     # 6. Load remaining tiny parameters/buffers (RMSNorm weights & layer_scalar).
     for name, _ in list(model.named_parameters()):
@@ -339,6 +420,14 @@ def load_quantized_gemma4(model_path: Path, bits: int = 4) -> tuple[Gemma4ForCau
     print(f"Loaded in         : {elapsed:.1f}s")
     print(f"Quantized layers  : {len(linear_names)} Linear layers -> INT{bits}")
     print(f"Backbone size     : {bf16_bytes / 1024**3:.2f} GiB (BF16) -> {quant_bytes / 1024**3:.2f} GiB (INT{bits})")
+    if lora_adapter is not None:
+        if lora_mode == "attach":
+            print(
+                f"LoRA adapters     : {attached_count}/{len(lora_pairs)} attached | "
+                f"{adapter_fp32_bytes / 1024**2:.2f} MiB (FP32) -> {adapter_quant_bytes / 1024**2:.2f} MiB (INT{adapter_bits})"
+            )
+        else:
+            print(f"LoRA adapters     : {attached_count}/{len(lora_pairs)} merged before INT{bits} quantization")
     print(f"PLE lookup table  : 4.38 GiB kept on disk (direct seek/read row-by-row)")
     print(f"Process RAM (RSS) : {rss_gib():.2f} GiB | System free RAM: {free_ram_gib():.2f} GiB")
 
@@ -357,13 +446,22 @@ def main() -> None:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--greedy", action="store_true", help="Use deterministic greedy decoding.")
     parser.add_argument("--think", action="store_true", help="Enable Gemma 4 thinking mode.")
+    parser.add_argument("--lora-adapter", type=Path, default=None, help="Optional `.pt` LoRA adapter file to load.")
+    parser.add_argument("--lora-mode", choices=("attach", "merge"), default="attach", help="attach=quantize LoRA A/B separately, merge=fuse before quantizing base.")
+    parser.add_argument("--adapter-bits", type=int, choices=(4, 8), default=4, help="Quantization bit-width for LoRA adapters in attach mode.")
     args = parser.parse_args()
 
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
     print(f"=== Loading {args.model_path.name} (INT{args.bits} + disk-backed PLE) ===")
     processor = AutoProcessor.from_pretrained(args.model_path)
-    model, _st_handle = load_quantized_gemma4(args.model_path, bits=args.bits)
+    model, _st_handle = load_quantized_gemma4(
+        args.model_path,
+        bits=args.bits,
+        lora_adapter=args.lora_adapter,
+        lora_mode=args.lora_mode,
+        adapter_bits=args.adapter_bits,
+    )
 
     messages = [
         {"role": "system", "content": args.system},
