@@ -67,6 +67,7 @@ All 32 runs below (16 configurations: **4 networks × 4 topologies**, each with 
 | **6a** | **Mac MPS LoRA → Windows INT4 (`attach`)** | Windows INT4 base + **`8.87 MiB`** INT4 A/B (`175/175`) | **`15.5s`** | **`0.33 tok/s`** (`16` tok in `48.6s`) | `2.42 GiB` RSS | `"Bhavik's home AI cluster is codenamed Project Nebula."` ★ |
 | **6b** | **Mac MPS LoRA → Windows INT4 (`merge`)** | Windows delta fused before INT4 base quant | `18.1s` | `0.30 tok/s` (`14` tok in `46.3s`) | `2.43 GiB` RSS | `"Bhavik's home AI cluster codename Project Nebula."` *(slight rounding loss)* |
 | **6c** | **Mac MPS LoRA → `amd-a8` INT4 (`attach`)** | `amd-a8` INT4 base + **`8.87 MiB`** INT4 A/B (`175/175`) | `68.9s` | **`0.09 tok/s`** (`16` tok in `183.0s`) | `2.37 GiB` RSS | `"Bhavik's home AI cluster is codenamed Project Nebula."` ★ |
+| **7** | **OpenVINO GenAI INT4 (Windows CPU)** | Windows `VLMPipeline` local INT4 IR (`4.36 GiB`, `276` int4_asym grp-128) | **`8.78s`** | **`8.60 tok/s`** (`TTFT=4233.6 ms`, `7.84s` wall) | `3.20 GiB` RSS | **28.7× faster** than PyTorch `quantized_inference.py` (`0.30 tok/s`); OpenVINO GPU plugin targets Intel only (fails on AMD 660M) |
 
 ### Adapter Workflow Takeaway
 
