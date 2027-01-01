@@ -4,3 +4,7 @@ transformers>=5.0.0
 accelerate
 safetensors
 pillow
+# Fast fused CPU inference (pulls openvino, openvino-tokenizers, openvino-telemetry):
+openvino-genai
+# Optional export-only packages (keep in a separate .venv_ov_export to avoid downgrading torch/transformers):
+#   pip install "optimum-intel[openvino]" nncf --extra-index-url https://download.pytorch.org/whl/cpu
