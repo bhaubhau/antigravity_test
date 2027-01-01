@@ -12,6 +12,7 @@ Supports dynamic LoRA adapter attach/enable/disable via `AdapterConfig`
 Usage:
   python run_openvino.py --model-dir C:\\Users\\...\\downloaded_models\\gemma-4-e2b-it-int4-ov
   python run_openvino.py --model-dir <ov_dir> --prompt "Explain quantization in 2 sentences." --max-new-tokens 64
+  python run_openvino.py --model-dir <ov_dir> --prompt-file prompt.txt --max-new-tokens 256
   python run_openvino.py --model-dir <ov_dir> --adapter my_lora.safetensors --adapter-alpha 1.0
 """
 
@@ -36,12 +37,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fast OpenVINO GenAI inference for Gemma 4.")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_OV_DIR)
     parser.add_argument("--device", default="CPU", help="OpenVINO device (CPU, GPU, NPU, AUTO).")
-    parser.add_argument("--prompt", default="Explain quantization for local AI models in 2 short sentences.")
+    prompt_group = parser.add_mutually_exclusive_group()
+    prompt_group.add_argument("--prompt", default=None, help="Inline prompt text.")
+    prompt_group.add_argument("--prompt-file", type=Path, default=None, help="Path to a UTF-8 text file containing the prompt.")
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--temperature", type=float, default=0.0, help="0.0 = greedy decoding.")
     parser.add_argument("--adapter", type=Path, default=None, help="Optional dynamic LoRA adapter (.safetensors).")
     parser.add_argument("--adapter-alpha", type=float, default=1.0, help="Adapter scaling strength (0.0 disables).")
     args = parser.parse_args()
+
+    if args.prompt_file is not None:
+        if not args.prompt_file.exists():
+            raise FileNotFoundError(f"Prompt file not found: {args.prompt_file}")
+        prompt_text = args.prompt_file.read_text(encoding="utf-8").strip()
+        if not prompt_text:
+            raise ValueError(f"Prompt file is empty: {args.prompt_file}")
+    elif args.prompt is not None:
+        prompt_text = args.prompt
+    else:
+        prompt_text = "Explain quantization for local AI models in 2 short sentences."
 
     if not args.model_dir.exists():
         raise FileNotFoundError(
@@ -78,7 +92,7 @@ def main() -> None:
 
     # Pre-format using Gemma 4's native turn markers so OpenVINO's Jinja parser
     # doesn't choke on multiline string literals inside `chat_template.jinja`.
-    formatted_prompt = f"<|turn>user\n{args.prompt}<turn|>\n<|turn>model\n"
+    formatted_prompt = f"<|turn>user\n{prompt_text}<turn|>\n<|turn>model\n"
 
     # Stream tokens live and count exact generated tokens via callback.
     token_count = 0
